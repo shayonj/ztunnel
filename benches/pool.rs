@@ -233,6 +233,81 @@ async fn spawn_hbone_server(
     (counters, task)
 }
 
+async fn spawn_delayed_hbone_server(
+    bind_addr: SocketAddr,
+    cfg: &Config,
+    handshake_delay: Duration,
+) -> (Arc<ServerCounters>, tokio::task::JoinHandle<()>) {
+    use ztunnel::tls::ServerCertProvider;
+    let listener = TcpListener::bind(bind_addr).await.unwrap();
+    let dst_identity = Identity::Spiffe {
+        trust_domain: "cluster.local".into(),
+        namespace: "default".into(),
+        service_account: "default".into(),
+    };
+    let certs = ztunnel::tls::mock::generate_test_certs(
+        &dst_identity.into(),
+        Duration::from_secs(0),
+        Duration::from_secs(3600),
+    );
+    let mut cert_provider = ztunnel::tls::mock::MockServerCertProvider::new(certs);
+    let tls_cfg = cert_provider.fetch_cert().await.unwrap();
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+    let counters = ServerCounters::new();
+    let counters_srv = counters.clone();
+    let window_size = cfg.window_size;
+    let connection_window_size = cfg.connection_window_size;
+    let frame_size = cfg.frame_size;
+
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = tcp.set_nodelay(true);
+            let acceptor = tls_acceptor.clone();
+            let counters_conn = counters_srv.clone();
+            tokio::spawn(async move {
+                if !handshake_delay.is_zero() {
+                    tokio::time::sleep(handshake_delay).await;
+                }
+                let Ok(stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                counters_conn.opens.fetch_add(1, Ordering::SeqCst);
+                let server = ztunnel::hyper_util::http2_server()
+                    .initial_stream_window_size(window_size)
+                    .initial_connection_window_size(connection_window_size)
+                    .max_frame_size(frame_size)
+                    .max_header_list_size(65536)
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(stream),
+                        service_fn(|req: Request<Incoming>| async move {
+                            tokio::spawn(async move {
+                                if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                    let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                                    let mut buf = [0u8; 64];
+                                    loop {
+                                        match io.read(&mut buf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if io.write_all(&buf[..n]).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = io.shutdown().await;
+                                }
+                            });
+                            Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+                        }),
+                    );
+                let _ = server.await;
+                counters_conn.closes.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (counters, task)
+}
+
 async fn spawn_failing_server(
     bind_addr: SocketAddr,
     hold: Duration,
@@ -685,10 +760,76 @@ fn churn_10x32(c: &mut Criterion) {
     group.finish();
 }
 
+fn cold_burst(c: &mut Criterion) {
+    if is_bench_mode() {
+        raise_nofile_limit();
+    }
+    let rt = build_rt();
+    let mut group = c.benchmark_group("pool_cold_burst");
+    group.sample_size(10);
+    group.sampling_mode(SamplingMode::Flat);
+    group.warm_up_time(Duration::from_millis(50));
+    group.measurement_time(Duration::from_millis(300));
+
+    let conc = if is_bench_mode() { 32usize } else { 4usize };
+    let cases = [
+        ("cap2_loopback", 2u16, Duration::ZERO),
+        ("cap4_loopback", 4, Duration::ZERO),
+        ("cap100_loopback", 100, Duration::ZERO),
+        ("cap2_2ms_handshake_delay", 2, Duration::from_millis(2)),
+        ("cap4_2ms_handshake_delay", 4, Duration::from_millis(2)),
+    ];
+
+    for (idx, (name, cap, delay)) in cases.into_iter().enumerate() {
+        let src = case_src_ip(60 + idx as u8);
+        let total_opens = Arc::new(AtomicU64::new(0));
+        let total_iters = Arc::new(AtomicU64::new(0));
+        let opens_ref = total_opens.clone();
+        let iters_ref = total_iters.clone();
+        group.throughput(Throughput::Elements(conc as u64));
+        group.bench_function(format!("{name}_conc{conc}"), |b| {
+            b.to_async(&rt).iter_custom(|iters| {
+                let opens_ref = opens_ref.clone();
+                let iters_ref = iters_ref.clone();
+                async move {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iters {
+                        let env = BenchEnv::start(cap, Duration::from_secs(60)).await;
+                        let (counters, srv_task) = spawn_delayed_hbone_server(
+                            SocketAddr::new(DST_PRIMARY, env.hbone_port),
+                            &env.cfg,
+                            delay,
+                        )
+                        .await;
+                        let start = Instant::now();
+                        run_echo_burst(&env.ta, src, DST_PRIMARY, conc).await;
+                        elapsed += start.elapsed();
+                        opens_ref
+                            .fetch_add(counters.opens.load(Ordering::SeqCst), Ordering::SeqCst);
+                        iters_ref.fetch_add(1, Ordering::SeqCst);
+                        srv_task.abort();
+                        env.stop().await;
+                    }
+                    elapsed
+                }
+            })
+        });
+        if is_bench_mode() {
+            let opens = total_opens.load(Ordering::SeqCst);
+            let iters = total_iters.load(Ordering::SeqCst).max(1);
+            println!(
+                "[pool_cold_burst/{name}_conc{conc}] opens_per_iter={} total_opens={opens} iters={iters}",
+                opens / iters,
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().warm_up_time(Duration::from_millis(200));
-    targets = burst_reuse, bulk_transfer, unrelated_destination, failed_destination, churn_10x32
+    targets = burst_reuse, cold_burst, bulk_transfer, unrelated_destination, failed_destination, churn_10x32
 }
 
 criterion_main!(benches);

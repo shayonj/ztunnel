@@ -19,7 +19,7 @@ use futures_util::TryFutureExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tracing::{debug, trace};
 
@@ -29,6 +29,7 @@ use crate::proxy::h2::H2Stream;
 use crate::proxy::h2::client::{ConnReadiness, H2ConnectClient, ReservedClient, WorkloadKey};
 
 const MAX_POOLED_CONNECTIONS: usize = 500;
+const MAX_CONCURRENT_DIALS_PER_KEY: usize = 4;
 
 // A relatively nonstandard HTTP/2 connection pool designed to allow multiplexing proxied workload connections
 // over a (smaller) number of HTTP/2 mTLS tunnels.
@@ -57,7 +58,6 @@ struct PoolState {
 
 struct KeyState {
     conns: std::sync::Mutex<KeyConns>,
-    dial_lock: Mutex<()>,
     stream_freed: Arc<Notify>,
 }
 
@@ -67,8 +67,10 @@ impl KeyState {
             conns: std::sync::Mutex::new(KeyConns {
                 entries: Vec::new(),
                 retired: false,
+                in_flight_dials: 0,
+                waiters: 0,
+                last_dial_failed: false,
             }),
-            dial_lock: Mutex::new(()),
             stream_freed: Arc::new(Notify::new()),
         }
     }
@@ -77,6 +79,39 @@ impl KeyState {
 struct KeyConns {
     entries: Vec<PooledConn>,
     retired: bool,
+    in_flight_dials: usize,
+    waiters: usize,
+    last_dial_failed: bool,
+}
+
+impl KeyConns {
+    fn is_idle_empty(&self) -> bool {
+        self.entries.is_empty() && self.in_flight_dials == 0 && self.waiters == 0
+    }
+
+    fn try_reserve_existing(
+        &mut self,
+        key: &WorkloadKey,
+        dead_conns: &mut Vec<PooledConn>,
+    ) -> Option<ReservedClient> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match self.entries[i].client.try_reserve_stream() {
+                Ok(reserved) => {
+                    debug!("re-using connection for {}", key);
+                    return Some(reserved);
+                }
+                Err(ConnReadiness::Busy) => {
+                    i += 1;
+                }
+                Err(ConnReadiness::Dead) => {
+                    debug!("checked out broken connection for {}, dropping it", key);
+                    dead_conns.push(self.entries.remove(i));
+                }
+            }
+        }
+        None
+    }
 }
 
 struct PooledConn {
@@ -90,24 +125,78 @@ enum CheckoutOutcome {
     Retired,
 }
 
+enum AcquireStep<'a> {
+    Reserved(ReservedClient),
+    Dial(DialGuard<'a>),
+    Wait,
+    Retired,
+}
+
 enum ReapResult {
     Empty,
     NextCheck(Duration),
 }
 
-struct DialCleanup<'a> {
+struct WaiterGuard<'a> {
     pool: &'a PoolState,
     key: &'a WorkloadKey,
     key_state: &'a Arc<KeyState>,
-    guard: Option<tokio::sync::MutexGuard<'a, ()>>,
+    active: bool,
 }
 
-impl Drop for DialCleanup<'_> {
+impl WaiterGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        // Release dial_lock first so try_retire_key can remove an empty key when no waiter takes over.
-        drop(self.guard.take());
-        let is_empty = self.key_state.conns.lock().unwrap().entries.is_empty();
-        if is_empty {
+        if !self.active {
+            return;
+        }
+        let should_retire = {
+            let mut guard = self.key_state.conns.lock().unwrap();
+            guard.waiters -= 1;
+            guard.is_idle_empty()
+        };
+        if should_retire {
+            self.pool.try_retire_key(self.key, self.key_state);
+        }
+    }
+}
+
+struct DialGuard<'a> {
+    pool: &'a PoolState,
+    key: &'a WorkloadKey,
+    key_state: &'a Arc<KeyState>,
+    active: bool,
+}
+
+impl DialGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let (wakeups, should_retire) = {
+            let mut guard = self.key_state.conns.lock().unwrap();
+            guard.in_flight_dials -= 1;
+            // Clamp back to a single probe on dial failure or deadline-induced cancellation.
+            guard.last_dial_failed = true;
+            let wakeups = self.pool.wakeups_for_waiters(&guard, 0);
+            let should_retire = guard.is_idle_empty();
+            (wakeups, should_retire)
+        };
+        for _ in 0..wakeups {
+            self.key_state.stream_freed.notify_one();
+        }
+        if should_retire {
             self.pool.try_retire_key(self.key, self.key_state);
         }
     }
@@ -211,6 +300,54 @@ impl PoolState {
         }
     }
 
+    fn effective_max_streams(&self, guard: &KeyConns) -> usize {
+        usize::from(
+            guard
+                .entries
+                .last()
+                .map(|e| e.client.max_allowed_streams)
+                .unwrap_or(self.spawner.cfg.pool_max_streams_per_conn),
+        )
+    }
+
+    fn promised_waiter_slots(&self, guard: &KeyConns) -> usize {
+        let spare_per_dial = self.effective_max_streams(guard).saturating_sub(1);
+        guard.in_flight_dials.saturating_mul(spare_per_dial)
+    }
+
+    fn dial_limit(&self, guard: &KeyConns) -> usize {
+        if !guard.entries.is_empty() && !guard.last_dial_failed {
+            MAX_CONCURRENT_DIALS_PER_KEY
+        } else {
+            1
+        }
+    }
+
+    fn wakeups_for_waiters(&self, guard: &KeyConns, newly_added_spare_slots: usize) -> usize {
+        if guard.waiters == 0 {
+            return 0;
+        }
+        let effective_max_streams = self.effective_max_streams(guard);
+        let unsatisfied = guard
+            .waiters
+            .saturating_sub(newly_added_spare_slots)
+            .saturating_sub(self.promised_waiter_slots(guard));
+        let available_dial_slots = self.dial_limit(guard).saturating_sub(guard.in_flight_dials);
+        let needed_dials = unsatisfied.div_ceil(effective_max_streams.max(1));
+        let dials_to_start = needed_dials.min(available_dial_slots);
+        newly_added_spare_slots
+            .saturating_add(dials_to_start)
+            .min(guard.waiters)
+    }
+
+    fn release_dead_conns(&self, dead_conns: Vec<PooledConn>) {
+        let dead_count = dead_conns.len();
+        if dead_count > 0 {
+            self.total_conns.fetch_sub(dead_count, Ordering::SeqCst);
+            drop(dead_conns);
+        }
+    }
+
     fn try_checkout_existing(
         &self,
         key: &WorkloadKey,
@@ -222,37 +359,71 @@ impl PoolState {
             if guard.retired {
                 return CheckoutOutcome::Retired;
             }
-            let mut i = 0;
-            let mut selected = None;
-            while i < guard.entries.len() {
-                match guard.entries[i].client.try_reserve_stream() {
-                    Ok(reserved) => {
-                        debug!("re-using connection for {}", key);
-                        selected = Some(reserved);
-                        break;
-                    }
-                    Err(ConnReadiness::Busy) => {
-                        i += 1;
-                    }
-                    Err(ConnReadiness::Dead) => {
-                        debug!("checked out broken connection for {}, dropping it", key);
-                        dead_conns.push(guard.entries.remove(i));
-                    }
-                }
-            }
-            selected
+            guard.try_reserve_existing(key, &mut dead_conns)
         };
-
-        let dead_count = dead_conns.len();
-        if dead_count > 0 {
-            self.total_conns.fetch_sub(dead_count, Ordering::SeqCst);
-            drop(dead_conns);
-        }
+        self.release_dead_conns(dead_conns);
 
         match chosen {
             Some(reserved) => CheckoutOutcome::Reserved(reserved),
             None => CheckoutOutcome::None,
         }
+    }
+
+    fn try_acquire_or_wait<'a>(
+        &'a self,
+        key: &'a WorkloadKey,
+        key_state: &'a Arc<KeyState>,
+        waiter_guard: &mut Option<WaiterGuard<'a>>,
+    ) -> AcquireStep<'a> {
+        let mut dead_conns = Vec::new();
+        let step = {
+            let mut guard = key_state.conns.lock().unwrap();
+            if guard.retired {
+                debug_assert!(waiter_guard.is_none());
+                AcquireStep::Retired
+            } else if let Some(reserved) = guard.try_reserve_existing(key, &mut dead_conns) {
+                if let Some(mut wg) = waiter_guard.take() {
+                    wg.disarm();
+                    guard.waiters -= 1;
+                }
+                AcquireStep::Reserved(reserved)
+            } else {
+                let other_waiters = if waiter_guard.is_some() {
+                    guard.waiters - 1
+                } else {
+                    guard.waiters
+                };
+                if other_waiters >= self.promised_waiter_slots(&guard)
+                    && guard.in_flight_dials < self.dial_limit(&guard)
+                {
+                    if let Some(mut wg) = waiter_guard.take() {
+                        wg.disarm();
+                        guard.waiters -= 1;
+                    }
+                    guard.in_flight_dials += 1;
+                    AcquireStep::Dial(DialGuard {
+                        pool: self,
+                        key,
+                        key_state,
+                        active: true,
+                    })
+                } else {
+                    if waiter_guard.is_none() {
+                        guard.waiters += 1;
+                        *waiter_guard = Some(WaiterGuard {
+                            pool: self,
+                            key,
+                            key_state,
+                            active: true,
+                        });
+                    }
+                    AcquireStep::Wait
+                }
+            }
+        };
+        self.release_dead_conns(dead_conns);
+
+        step
     }
 
     fn try_retire_key(&self, key: &WorkloadKey, target: &Arc<KeyState>) {
@@ -263,11 +434,8 @@ impl PoolState {
                 if !Arc::ptr_eq(current, target) {
                     return Some(current.clone());
                 }
-                let Ok(_dial) = current.dial_lock.try_lock() else {
-                    return Some(current.clone());
-                };
                 let mut conns = current.conns.lock().unwrap();
-                if !conns.entries.is_empty() {
+                if !conns.is_idle_empty() {
                     return Some(current.clone());
                 }
                 conns.retired = true;
@@ -364,7 +532,7 @@ impl PoolState {
                         i += 1;
                     }
                 }
-                if conns.entries.is_empty() && !conns.retired {
+                if conns.is_idle_empty() && !conns.retired {
                     to_retire.push((key.clone(), key_state.clone()));
                 }
             }
@@ -513,33 +681,46 @@ impl WorkloadHBONEPool {
 
     fn insert_new_conn(
         &self,
-        key_state: &Arc<KeyState>,
         client: H2ConnectClient,
+        dial_guard: &mut DialGuard<'_>,
     ) -> ReservedClient {
         let reserved = client.reserve_initial_stream();
-        if client.max_allowed_streams == 0 {
-            return reserved;
-        }
-        let id = self.state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let pool_this = client.max_allowed_streams > 0;
         let spare_slots = usize::from(client.max_allowed_streams.saturating_sub(1));
-        let total = {
+        let key_state = dial_guard.key_state;
+        let (pooled_total, wakeups, should_retire) = {
             let mut guard = key_state.conns.lock().unwrap();
             debug_assert!(
                 !guard.retired,
-                "cannot insert into a retired key while holding dial_lock"
+                "cannot insert into a retired key while holding an in-flight dial"
             );
-            // Increment total_conns before exposing the entry so a concurrent prune
-            // of a broken connection can never underflow total_conns.
-            let total = self.state.total_conns.fetch_add(1, Ordering::SeqCst) + 1;
-            guard.entries.push(PooledConn { id, client });
-            total
+            dial_guard.disarm();
+            guard.in_flight_dials -= 1;
+            let pooled_total = if pool_this {
+                let id = self.state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                guard.last_dial_failed = false;
+                // Increment total_conns before exposing the entry so a concurrent prune
+                // of a broken connection can never underflow total_conns.
+                let total = self.state.total_conns.fetch_add(1, Ordering::SeqCst) + 1;
+                guard.entries.push(PooledConn { id, client });
+                Some(total)
+            } else {
+                None
+            };
+            let wakeups = self.state.wakeups_for_waiters(&guard, spare_slots);
+            let should_retire = !pool_this && guard.is_idle_empty();
+            (pooled_total, wakeups, should_retire)
         };
-        for _ in 0..spare_slots {
+        for _ in 0..wakeups {
             key_state.stream_freed.notify_one();
         }
-        self.ensure_reaper_running();
-        if total > self.state.max_pooled_connections {
-            self.state.evict_excess();
+        if let Some(total) = pooled_total {
+            self.ensure_reaper_running();
+            if total > self.state.max_pooled_connections {
+                self.state.evict_excess();
+            }
+        } else if should_retire {
+            self.state.try_retire_key(dial_guard.key, key_state);
         }
         reserved
     }
@@ -566,8 +747,9 @@ impl WorkloadHBONEPool {
     }
 
     // Obtain a pooled connection with a reserved stream slot. Prefers the earliest ready
-    // connection for this key. When none has capacity, serializes connection creation per key
-    // while waking waiters immediately if an existing connection frees a stream.
+    // connection for this key. Unproven or recently failed keys serialize to a single probe dial;
+    // once a healthy connection exists, concurrent dials expand up to MAX_CONCURRENT_DIALS_PER_KEY
+    // when waiting demand exceeds capacity promised by in-flight dials.
     async fn connect(
         &self,
         workload_key: &WorkloadKey,
@@ -585,49 +767,26 @@ impl WorkloadHBONEPool {
                 CheckoutOutcome::None => {}
             }
 
-            let dial_guard = {
-                // Keep the dial_lock wait future pinned across stream-freed wakeups so
-                // a woken waiter that loses a race to a fast-path caller keeps its FIFO place.
-                let dial_fut = key_state.dial_lock.lock();
-                tokio::pin!(dial_fut);
-                loop {
-                    let notified = key_state.stream_freed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
+            let mut waiter_guard: Option<WaiterGuard<'_>> = None;
+            let dial_guard = loop {
+                let notified = key_state.stream_freed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
-                    match self.state.try_checkout_existing(workload_key, &key_state) {
-                        CheckoutOutcome::Reserved(reserved) => return Ok(reserved),
-                        CheckoutOutcome::Retired => break None,
-                        CheckoutOutcome::None => {}
-                    }
-
-                    tokio::select! {
-                        biased;
-                        guard = &mut dial_fut => break Some(guard),
-                        _ = &mut notified => {}
-                    }
+                match self
+                    .state
+                    .try_acquire_or_wait(workload_key, &key_state, &mut waiter_guard)
+                {
+                    AcquireStep::Reserved(reserved) => return Ok(reserved),
+                    AcquireStep::Retired => break None,
+                    AcquireStep::Dial(dial_guard) => break Some(dial_guard),
+                    AcquireStep::Wait => notified.await,
                 }
             };
-            let Some(dial_guard) = dial_guard else {
+            let Some(mut dial_guard) = dial_guard else {
                 tokio::task::yield_now().await;
                 continue;
             };
-            let _cleanup = DialCleanup {
-                pool: &self.state,
-                key: workload_key,
-                key_state: &key_state,
-                guard: Some(dial_guard),
-            };
-
-            match self.state.try_checkout_existing(workload_key, &key_state) {
-                CheckoutOutcome::Reserved(reserved) => return Ok(reserved),
-                CheckoutOutcome::Retired => {
-                    drop(_cleanup);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                CheckoutOutcome::None => {}
-            }
 
             debug!("new connection needed for {}", workload_key);
             let client = self
@@ -640,7 +799,7 @@ impl WorkloadHBONEPool {
                     key_state.stream_freed.clone(),
                 )
                 .await?;
-            let reserved = self.insert_new_conn(&key_state, client);
+            let reserved = self.insert_new_conn(client, &mut dial_guard);
             return Ok(reserved);
         }
     }
@@ -1416,7 +1575,7 @@ mod test {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_stalled_tls_server().await;
 
-        // With no deadline, this connect holds the key's lock for as long as the TLS handshake stalls.
+        // With no deadline, this connect holds the key's single initial probe slot while TLS stalls.
         let holder = pool.clone();
         let key = key_to(addr, 2);
         tokio::spawn(async move {
@@ -1522,82 +1681,112 @@ mod test {
         srv_task.abort();
     }
 
+    async fn open_saturated_conn(
+        pool: &WorkloadHBONEPool,
+        key: &WorkloadKey,
+        addr: SocketAddr,
+        accepts: &mut UnboundedReceiver<GatedConn>,
+        cap: usize,
+    ) -> Vec<(H2Stream, Option<Baggage>)> {
+        let p0 = pool.clone();
+        let k0 = key.clone();
+        let t0 = tokio::spawn(async move {
+            p0.send_request_pooled(&k0, connect_req(addr), None)
+                .await
+                .unwrap()
+        });
+        accepts.recv().await.unwrap().proceed();
+        let mut held = vec![t0.await.unwrap()];
+        for _ in 1..cap {
+            held.push(
+                pool.send_request_pooled(key, connect_req(addr), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        held
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waiter_wakes_on_stream_close_during_stalled_dial() {
-        use http_body_util::Empty;
-        let (pool, _srv) = setup_test(1).await;
+        // Case 1 (cap=2): waiter coalesces behind one stalled dial and wakes when a stream closes.
+        {
+            let (pool, _srv) = setup_test(2).await;
+            let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+            let key = key_to(addr, 2);
+            let mut held = open_saturated_conn(&pool, &key, addr, &mut accepts, 2).await;
 
-        // First accepted connection completes TLS+H2 normally; second connection stalls TLS
-        // forever so any caller waiting on dial_lock would time out unless woken by stream close.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (second_accepted_tx, second_accepted_rx) = oneshot::channel::<()>();
-        let certs = crate::tls::mock::generate_test_certs(
-            &Identity::default().into(),
-            Duration::from_secs(0),
-            Duration::from_secs(100),
-        );
-        use crate::tls::ServerCertProvider;
-        let mut acceptor = crate::tls::mock::MockServerCertProvider::new(certs);
-        let srv_task = tokio::spawn(async move {
-            let (first_tcp, _) = listener.accept().await.unwrap();
-            let tls_cfg = acceptor.fetch_cert().await.unwrap();
-            let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
-            let first_tls = tls_acceptor.accept(first_tcp).await.unwrap();
-            tokio::spawn(crate::hyper_util::http2_server().serve_connection(
-                hyper_util::rt::TokioIo::new(first_tls),
-                service_fn(|req: Request<Incoming>| async move {
-                    tokio::spawn(async move {
-                        if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                            let mut io = hyper_util::rt::TokioIo::new(upgraded);
-                            tcp::handle_stream(tcp::Mode::ReadWrite, &mut io).await;
-                        }
-                    });
-                    Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
-                }),
-            ));
+            // Connection 0 is saturated (2/2). Caller 3 stalls in TLS; caller 4 coalesces as a waiter.
+            let p3 = pool.clone();
+            let k3 = key.clone();
+            let dialer = tokio::spawn(async move {
+                let _ = p3.send_request_pooled(&k3, connect_req(addr), None).await;
+            });
+            let _stalled = accepts.recv().await.unwrap();
 
-            // Hold the second TCP connection without speaking TLS.
-            let (_stalled_tcp, _) = listener.accept().await.unwrap();
-            let _ = second_accepted_tx.send(());
-            future::pending::<()>().await;
-        });
+            let p4 = pool.clone();
+            let k4 = key.clone();
+            let waiter = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                p4.send_request_pooled(&k4, connect_req(addr), Some(deadline))
+                    .await
+            });
+            wait_for_key_counts(&pool, &key, 1, 1).await;
 
-        let key = key_to(addr, 2);
-        // Saturate connection 0 (cap=1).
-        let s0 = pool
-            .send_request_pooled(&key, connect_req(addr), None)
-            .await
-            .unwrap();
-
-        // Caller 2 sees connection 0 saturated and enters the stalled dial while holding dial_lock.
-        let p2 = pool.clone();
-        let k2 = key.clone();
-        let dialer = tokio::spawn(async move {
-            let _ = p2.send_request_pooled(&k2, connect_req(addr), None).await;
-        });
-        second_accepted_rx.await.unwrap();
-
-        // Caller 3 arrives while dial_lock is held by the stalled dialer.
-        let p3 = pool.clone();
-        let k3 = key.clone();
-        let waiter = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            p3.send_request_pooled(&k3, connect_req(addr), Some(deadline))
+            held.pop();
+            let s4 = tokio::time::timeout(Duration::from_millis(500), waiter)
                 .await
-        });
-        tokio::time::sleep(Duration::from_millis(25)).await;
+                .expect("coalesced waiter should wake on stream close")
+                .unwrap()
+                .expect("waiter should reuse connection 0");
+            drop((held, s4));
+            dialer.abort();
+            srv_task.abort();
+        }
 
-        // Closing s0 frees a slot on connection 0 and must wake caller 3 immediately.
-        drop(s0);
-        let s3 = tokio::time::timeout(Duration::from_millis(500), waiter)
-            .await
-            .expect("waiter should wake on stream close instead of blocking on stalled dial")
-            .unwrap()
-            .expect("waiter should reuse connection 0");
-        drop(s3);
-        dialer.abort();
-        srv_task.abort();
+        // Case 2 (cap=1): MAX_CONCURRENT_DIALS_PER_KEY stalled dials fill the dial bound;
+        // an additional waiter wakes immediately when connection 0 frees its stream.
+        {
+            let (pool, _srv) = setup_test(1).await;
+            let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+            let key = key_to(addr, 2);
+            let held = open_saturated_conn(&pool, &key, addr, &mut accepts, 1).await;
+
+            let mut dialers = Vec::new();
+            let mut stalled = Vec::new();
+            for _ in 0..MAX_CONCURRENT_DIALS_PER_KEY {
+                let p = pool.clone();
+                let k = key.clone();
+                dialers.push(tokio::spawn(async move {
+                    let _ = p.send_request_pooled(&k, connect_req(addr), None).await;
+                }));
+                stalled.push(accepts.recv().await.unwrap());
+            }
+
+            let pw = pool.clone();
+            let kw = key.clone();
+            let waiter = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                pw.send_request_pooled(&kw, connect_req(addr), Some(deadline))
+                    .await
+            });
+            wait_for_key_counts(&pool, &key, MAX_CONCURRENT_DIALS_PER_KEY, 1).await;
+
+            drop(held);
+            let sw = tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect(
+                    "bounded waiter should wake on stream close instead of blocking on stalled dials",
+                )
+                .unwrap()
+                .expect("waiter should reuse connection 0");
+            drop(sw);
+            for d in dialers {
+                d.abort();
+            }
+            drop(stalled);
+            srv_task.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1801,6 +1990,554 @@ mod test {
         stalled_task.abort();
         drop(pool);
         assert_opens_drops!(srv, 1, 1);
+    }
+
+    enum GatedAction {
+        Proceed,
+        Fail,
+    }
+
+    struct GatedConn {
+        tx: Option<oneshot::Sender<GatedAction>>,
+    }
+
+    impl GatedConn {
+        fn proceed(mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(GatedAction::Proceed);
+            }
+        }
+
+        fn fail(mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(GatedAction::Fail);
+            }
+        }
+    }
+
+    async fn spawn_gated_server() -> (
+        SocketAddr,
+        UnboundedReceiver<GatedConn>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::tls::ServerCertProvider;
+        use http_body_util::Empty;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let certs = crate::tls::mock::generate_test_certs(
+            &Identity::default().into(),
+            Duration::from_secs(0),
+            Duration::from_secs(100),
+        );
+        let mut cert_provider = crate::tls::mock::MockServerCertProvider::new(certs);
+        let tls_cfg = cert_provider.fetch_cert().await.unwrap();
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+        let (accept_tx, accept_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
+                let (action_tx, action_rx) = oneshot::channel();
+                if accept_tx
+                    .send(GatedConn {
+                        tx: Some(action_tx),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    match action_rx.await {
+                        Ok(GatedAction::Proceed) => {
+                            let Ok(tls) = acceptor.accept(tcp).await else {
+                                return;
+                            };
+                            let _ = crate::hyper_util::http2_server()
+                                .serve_connection(
+                                    hyper_util::rt::TokioIo::new(tls),
+                                    service_fn(|req: Request<Incoming>| async move {
+                                        tokio::spawn(async move {
+                                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                                let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                                                tcp::handle_stream(tcp::Mode::ReadWrite, &mut io)
+                                                    .await;
+                                            }
+                                        });
+                                        Ok::<_, Infallible>(Response::new(
+                                            Empty::<bytes::Bytes>::new(),
+                                        ))
+                                    }),
+                                )
+                                .await;
+                        }
+                        Ok(GatedAction::Fail) | Err(_) => {
+                            drop(tcp);
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accept_rx, task)
+    }
+
+    async fn wait_for_key_counts(
+        pool: &WorkloadHBONEPool,
+        key: &WorkloadKey,
+        want_in_flight: usize,
+        want_waiters: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let counts = {
+                    let guard = pool.state.keys.guard();
+                    pool.state.keys.get(key, &guard).map(|ks| {
+                        let conns = ks.conns.lock().unwrap();
+                        (conns.in_flight_dials, conns.waiters)
+                    })
+                };
+                if counts == Some((want_in_flight, want_waiters)) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("timed out waiting for in_flight={want_in_flight}, waiters={want_waiters}")
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cold_burst_probes_once_then_expands_bounded() {
+        let (pool, _srv) = setup_test(2).await;
+        let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+        let key = key_to(addr, 2);
+
+        const CALLERS: usize = 16;
+        let hold = Arc::new(tokio::sync::Barrier::new(CALLERS));
+        let mut tasks = Vec::with_capacity(CALLERS);
+        for _ in 0..CALLERS {
+            let p = pool.clone();
+            let k = key.clone();
+            let h = hold.clone();
+            tasks.push(tokio::spawn(async move {
+                let s = p
+                    .send_request_pooled(&k, connect_req(addr), None)
+                    .await
+                    .unwrap();
+                h.wait().await;
+                drop(s);
+            }));
+        }
+
+        // Unproven key must run only a single initial probe while the remaining 15 callers wait.
+        let probe = accepts.recv().await.unwrap();
+        wait_for_key_counts(&pool, &key, 1, CALLERS - 1).await;
+        assert!(accepts.try_recv().is_err(), "unproven key must not dial >1");
+
+        // Releasing the probe satisfies 2 callers and expands to exactly MAX_CONCURRENT_DIALS_PER_KEY.
+        probe.proceed();
+        let mut batch1 = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DIALS_PER_KEY {
+            batch1.push(
+                tokio::time::timeout(Duration::from_secs(2), accepts.recv())
+                    .await
+                    .expect("expected bounded parallel expansion")
+                    .unwrap(),
+            );
+        }
+        wait_for_key_counts(
+            &pool,
+            &key,
+            MAX_CONCURRENT_DIALS_PER_KEY,
+            CALLERS - 2 - MAX_CONCURRENT_DIALS_PER_KEY,
+        )
+        .await;
+        assert!(
+            accepts.try_recv().is_err(),
+            "parallel dials must not exceed MAX_CONCURRENT_DIALS_PER_KEY"
+        );
+
+        // Release first expansion batch (4 conns -> 8 streams), leaving 6 callers needing 3 more conns.
+        for conn in batch1 {
+            conn.proceed();
+        }
+        let mut batch2 = Vec::new();
+        for _ in 0..3 {
+            batch2.push(
+                tokio::time::timeout(Duration::from_secs(2), accepts.recv())
+                    .await
+                    .expect("expected final 3 dials")
+                    .unwrap(),
+            );
+        }
+        for conn in batch2 {
+            conn.proceed();
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), future::join_all(tasks))
+            .await
+            .expect("all 16 callers should complete");
+        assert!(
+            accepts.try_recv().is_err(),
+            "must open exact minimum 8 connections with no duplicates"
+        );
+        wait_for_key_counts(&pool, &key, 0, 0).await;
+        assert_eq!(pool.state.total_conns.load(Ordering::Acquire), 8);
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_overdial_when_inflight_covers_demand() {
+        // cap=4: 1 saturated conn + 4 new callers => strictly 1 new dial (3 waiters coalesce).
+        let (pool, _srv) = setup_test(4).await;
+        let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+        let key = key_to(addr, 2);
+        let held = open_saturated_conn(&pool, &key, addr, &mut accepts, 4).await;
+
+        let wave: Vec<_> = (0..4)
+            .map(|_| {
+                let p = pool.clone();
+                let k = key.clone();
+                tokio::spawn(async move {
+                    p.send_request_pooled(&k, connect_req(addr), None)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let dial2 = accepts.recv().await.unwrap();
+        wait_for_key_counts(&pool, &key, 1, 3).await;
+        assert!(
+            accepts.try_recv().is_err(),
+            "in-flight dial already covers all 4 callers; must not launch a second dial"
+        );
+        dial2.proceed();
+        let extra = tokio::time::timeout(Duration::from_secs(2), future::join_all(wave))
+            .await
+            .expect("all 4 callers should share connection 2");
+        assert!(accepts.try_recv().is_err());
+        assert_eq!(pool.state.total_conns.load(Ordering::Acquire), 2);
+        drop((held, extra));
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failure_after_first_success_clamps_to_single_probe_and_recovers() {
+        let (pool, _srv) = setup_test(2).await;
+        let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+        let key = key_to(addr, 2);
+
+        // Establish and saturate connection 0 so bounded parallel dials are permitted.
+        let held = open_saturated_conn(&pool, &key, addr, &mut accepts, 2).await;
+
+        // 10 more callers arrive: first batch expands up to MAX_CONCURRENT_DIALS_PER_KEY (4).
+        const EXTRA: usize = 10;
+        let tasks: Vec<_> = (0..EXTRA)
+            .map(|_| {
+                let p = pool.clone();
+                let k = key.clone();
+                tokio::spawn(
+                    async move { p.send_request_pooled(&k, connect_req(addr), None).await },
+                )
+            })
+            .collect();
+
+        let mut initial_batch = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DIALS_PER_KEY {
+            initial_batch.push(accepts.recv().await.unwrap());
+        }
+        wait_for_key_counts(
+            &pool,
+            &key,
+            MAX_CONCURRENT_DIALS_PER_KEY,
+            EXTRA - MAX_CONCURRENT_DIALS_PER_KEY,
+        )
+        .await;
+
+        // Fail the first dial: the key must clamp back to a single dial, so no replacement
+        // dial starts while the remaining 3 dials are still in flight.
+        initial_batch.remove(0).fail();
+        wait_for_key_counts(
+            &pool,
+            &key,
+            MAX_CONCURRENT_DIALS_PER_KEY - 1,
+            EXTRA - MAX_CONCURRENT_DIALS_PER_KEY,
+        )
+        .await;
+        assert!(
+            accepts.try_recv().is_err(),
+            "failing one dial must clamp concurrency back to 1, not launch replacements"
+        );
+
+        // Fail the rest of the initial batch; subsequent callers must serialize strictly 1 at a time.
+        for conn in initial_batch {
+            conn.fail();
+        }
+        let remaining = EXTRA - MAX_CONCURRENT_DIALS_PER_KEY;
+        for rem in (0..remaining).rev() {
+            let next = tokio::time::timeout(Duration::from_secs(2), accepts.recv())
+                .await
+                .expect("expected next serialized probe")
+                .unwrap();
+            wait_for_key_counts(&pool, &key, 1, rem).await;
+            assert!(
+                accepts.try_recv().is_err(),
+                "must stay serialized at 1 in-flight after failure"
+            );
+            next.fail();
+        }
+        for res in future::join_all(tasks).await {
+            assert!(res.unwrap().is_err());
+        }
+
+        // Recovery: peer succeeds on 1 probe, then subsequent demand expands again.
+        let rec_hold = Arc::new(tokio::sync::Barrier::new(6));
+        let rec_tasks: Vec<_> = (0..6)
+            .map(|_| {
+                let p = pool.clone();
+                let k = key.clone();
+                let h = rec_hold.clone();
+                tokio::spawn(async move {
+                    let s = p
+                        .send_request_pooled(&k, connect_req(addr), None)
+                        .await
+                        .unwrap();
+                    h.wait().await;
+                    drop(s);
+                })
+            })
+            .collect();
+        let probe = accepts.recv().await.unwrap();
+        wait_for_key_counts(&pool, &key, 1, 5).await;
+        probe.proceed();
+        let mut expanded = Vec::new();
+        for _ in 0..2 {
+            expanded.push(
+                tokio::time::timeout(Duration::from_secs(2), accepts.recv())
+                    .await
+                    .expect("recovery probe must re-enable bounded expansion")
+                    .unwrap(),
+            );
+        }
+        for conn in expanded {
+            conn.proceed();
+        }
+        tokio::time::timeout(Duration::from_secs(2), future::join_all(rec_tasks))
+            .await
+            .expect("recovered burst should succeed");
+        drop(held);
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancellation_of_dialer_and_last_waiter_preserves_accounting() {
+        let (pool, _srv) = setup_test(2).await;
+        let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+        let key = key_to(addr, 2);
+
+        // Cold key: 1 dialer + 1 waiter. Cancel last waiter, then cancel dialer -> key retires.
+        let mut dialer = Box::pin(pool.connect(&key, None));
+        let accept_fut = accepts.recv();
+        let gated = tokio::select! {
+            _ = &mut dialer => panic!("dialer should wait on gated server"),
+            g = accept_fut => g.unwrap(),
+        };
+        let mut waiter = Box::pin(pool.connect(&key, None));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        wait_for_key_counts(&pool, &key, 1, 1).await;
+
+        drop(waiter);
+        wait_for_key_counts(&pool, &key, 1, 0).await;
+
+        drop(dialer);
+        drop(gated);
+        {
+            let guard = pool.state.keys.guard();
+            assert!(
+                pool.state.keys.get(&key, &guard).is_none(),
+                "empty key must retire once last waiter and dialer cancel"
+            );
+        }
+
+        // Proven key with 2 parallel dials + 2 waiters: cancelling 1 dialer must not strand waiters.
+        let held = open_saturated_conn(&pool, &key, addr, &mut accepts, 2).await;
+
+        let p_cancel = pool.clone();
+        let k_cancel = key.clone();
+        let dial_to_cancel = tokio::spawn(async move {
+            let _ = p_cancel
+                .send_request_pooled(&k_cancel, connect_req(addr), None)
+                .await;
+        });
+        let g1 = accepts.recv().await.unwrap();
+
+        let others: Vec<_> = (0..3)
+            .map(|_| {
+                let p = pool.clone();
+                let k = key.clone();
+                tokio::spawn(async move {
+                    p.send_request_pooled(&k, connect_req(addr), None)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let g2 = accepts.recv().await.unwrap();
+        wait_for_key_counts(&pool, &key, 2, 2).await;
+
+        // Cancel one dialer; remaining dialer + 1 follow-up dial must satisfy all 3 callers.
+        dial_to_cancel.abort();
+        let _ = dial_to_cancel.await;
+        drop(g1);
+        wait_for_key_counts(&pool, &key, 1, 2).await;
+
+        g2.proceed();
+        let g3 = tokio::time::timeout(Duration::from_secs(2), accepts.recv())
+            .await
+            .expect("remaining waiter must launch replacement dial after dialer cancellation")
+            .unwrap();
+        g3.proceed();
+
+        let streams = tokio::time::timeout(Duration::from_secs(2), future::join_all(others))
+            .await
+            .expect("all remaining callers should complete");
+        drop((held, streams));
+        wait_for_key_counts(&pool, &key, 0, 0).await;
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eviction_cap_and_idle_reap_reset_parallel_dials() {
+        // 1. Small global cap (2) still enforces total_conns <= 2 when parallel dials finish.
+        {
+            let (pool, _srv) = setup_test_with_cap(1, Duration::from_secs(60), 2).await;
+            let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+            let key = key_to(addr, 2);
+            let hold = Arc::new(tokio::sync::Barrier::new(5));
+            let tasks: Vec<_> = (0..5)
+                .map(|_| {
+                    let p = pool.clone();
+                    let k = key.clone();
+                    let h = hold.clone();
+                    tokio::spawn(async move {
+                        let s = p
+                            .send_request_pooled(&k, connect_req(addr), None)
+                            .await
+                            .unwrap();
+                        h.wait().await;
+                        drop(s);
+                    })
+                })
+                .collect();
+            accepts.recv().await.unwrap().proceed();
+            let mut expanded = Vec::new();
+            for _ in 0..MAX_CONCURRENT_DIALS_PER_KEY {
+                expanded.push(accepts.recv().await.unwrap());
+            }
+            wait_for_key_counts(&pool, &key, MAX_CONCURRENT_DIALS_PER_KEY, 0).await;
+            for conn in expanded {
+                conn.proceed();
+            }
+            tokio::time::timeout(Duration::from_secs(2), future::join_all(tasks))
+                .await
+                .expect("burst under tight pool cap should complete");
+            assert_eq!(pool.state.total_conns.load(Ordering::Acquire), 2);
+            srv_task.abort();
+        }
+
+        // 2. Repeated burst -> idle reap -> fresh burst starts back in single-probe mode.
+        {
+            let (pool, _srv) = setup_test_with_idle(2, Duration::from_millis(80)).await;
+            let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+            let key = key_to(addr, 2);
+            for cycle in 0..2 {
+                let hold = Arc::new(tokio::sync::Barrier::new(4));
+                let tasks: Vec<_> = (0..4)
+                    .map(|_| {
+                        let p = pool.clone();
+                        let k = key.clone();
+                        let h = hold.clone();
+                        tokio::spawn(async move {
+                            let s = p
+                                .send_request_pooled(&k, connect_req(addr), None)
+                                .await
+                                .unwrap();
+                            h.wait().await;
+                            drop(s);
+                        })
+                    })
+                    .collect();
+                let probe = accepts.recv().await.unwrap();
+                wait_for_key_counts(&pool, &key, 1, 3).await;
+                assert!(
+                    accepts.try_recv().is_err(),
+                    "cycle {cycle}: retired key must restart with single probe"
+                );
+                probe.proceed();
+                accepts.recv().await.unwrap().proceed();
+                tokio::time::timeout(Duration::from_secs(2), future::join_all(tasks))
+                    .await
+                    .expect("burst cycle should complete");
+
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let retired = {
+                            let guard = pool.state.keys.guard();
+                            pool.state.keys.get(&key, &guard).is_none()
+                        };
+                        if retired {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("idle reaper should retire key between cycles");
+            }
+            srv_task.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deadline_expiration_under_bounded_dials_releases_waiter_accounting() {
+        let (pool, _srv) = setup_test(1).await;
+        let (addr, mut accepts, srv_task) = spawn_gated_server().await;
+        let key = key_to(addr, 2);
+
+        // Saturate connection 0 so bounded parallel dials are permitted.
+        let held = open_saturated_conn(&pool, &key, addr, &mut accepts, 1).await;
+
+        // Fill all MAX_CONCURRENT_DIALS_PER_KEY slots with stalled dials.
+        let mut dialers = Vec::new();
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DIALS_PER_KEY {
+            let p = pool.clone();
+            let k = key.clone();
+            dialers.push(tokio::spawn(async move {
+                let _ = p.send_request_pooled(&k, connect_req(addr), None).await;
+            }));
+            stalled.push(accepts.recv().await.unwrap());
+        }
+
+        // Waiter hits PoolWait deadline and must decrement waiter count cleanly once.
+        let (err, _) = send_with_deadline(&pool, addr).await;
+        assert!(
+            matches!(err, Error::HandshakeTimeout(HBONEHandshakeStage::PoolWait)),
+            "got {err:?}"
+        );
+        wait_for_key_counts(&pool, &key, MAX_CONCURRENT_DIALS_PER_KEY, 0).await;
+
+        // Releasing the active stream and aborting stalled dials clears all accounting.
+        drop(held);
+        for d in dialers {
+            d.abort();
+            let _ = d.await;
+        }
+        drop(stalled);
+        wait_for_key_counts(&pool, &key, 0, 0).await;
+        srv_task.abort();
     }
 
     fn key(srv: &TestServer, ip: u8) -> WorkloadKey {
