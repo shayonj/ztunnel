@@ -35,6 +35,10 @@ harness = false
 name = "basic"
 harness = false
 
+[[bench]]
+name = "pool"
+harness = false
+
 [dependencies]
 # Enabled with 'tls-boring'
 boring-rustls-provider = { git = "https://github.com/janrueth/boring-rustls-provider", optional = true } #
@@ -113,7 +117,6 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["allo
 tracing-log = "0.2"
 backoff = "0.4"
 pin-project-lite = "0.2"
-pingora-pool = "0.9"
 flurry = "0.5"
 h2 = "0.4.19"
 http = "1.4"
