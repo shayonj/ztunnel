@@ -155,10 +155,72 @@ fn local_xds_config() -> ConfigSource {
     ConfigSource::Static(buf.into_inner().freeze())
 }
 
+async fn serve_hbone_conn(
+    stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    window_size: u32,
+    connection_window_size: u32,
+    frame_size: u32,
+    counters_conn: Arc<ServerCounters>,
+) {
+    let server = ztunnel::hyper_util::http2_server()
+        .initial_stream_window_size(window_size)
+        .initial_connection_window_size(connection_window_size)
+        .max_frame_size(frame_size)
+        .max_header_list_size(65536)
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(stream),
+            service_fn(|req: Request<Incoming>| async move {
+                let is_sink = req.uri().to_string().ends_with(&format!(":{SINK_PORT}"));
+                tokio::spawn(async move {
+                    if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                        if is_sink {
+                            let mut total = 0u64;
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                match io.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => total += n as u64,
+                                }
+                            }
+                            let _ = io.write_all(&total.to_be_bytes()).await;
+                            let _ = io.shutdown().await;
+                        } else {
+                            let mut buf = [0u8; 64];
+                            loop {
+                                match io.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if io.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = io.shutdown().await;
+                        }
+                    }
+                });
+                Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+            }),
+        );
+    let _ = server.await;
+    counters_conn.closes.fetch_add(1, Ordering::SeqCst);
+}
+
 async fn spawn_hbone_server(
     bind_addr: SocketAddr,
     cfg: &Config,
 ) -> (Arc<ServerCounters>, tokio::task::JoinHandle<()>) {
+    spawn_hbone_server_with_rtt(bind_addr, cfg, Duration::ZERO).await
+}
+
+async fn spawn_hbone_server_with_rtt(
+    bind_addr: SocketAddr,
+    cfg: &Config,
+    rtt: Duration,
+) -> (Arc<ServerCounters>, tokio::task::JoinHandle<()>) {
+    use ztunnel::tls::ServerCertProvider;
     let listener = TcpListener::bind(bind_addr).await.unwrap();
     let dst_identity = Identity::Spiffe {
         trust_domain: "cluster.local".into(),
@@ -170,63 +232,54 @@ async fn spawn_hbone_server(
         Duration::from_secs(0),
         Duration::from_secs(3600),
     );
-    let acceptor = ztunnel::tls::mock::MockServerCertProvider::new(certs);
-    let mut tls_stream = ztunnel::hyper_util::tls_server(acceptor, listener);
+    let mut acceptor = ztunnel::tls::mock::MockServerCertProvider::new(certs);
     let counters = ServerCounters::new();
     let counters_srv = counters.clone();
     let window_size = cfg.window_size;
     let connection_window_size = cfg.connection_window_size;
     let frame_size = cfg.frame_size;
 
+    if rtt.is_zero() {
+        let mut tls_stream = ztunnel::hyper_util::tls_server(acceptor, listener);
+        let task = tokio::spawn(async move {
+            while let Some(stream) = tls_stream.next().await {
+                counters_srv.opens.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(serve_hbone_conn(
+                    stream,
+                    window_size,
+                    connection_window_size,
+                    frame_size,
+                    counters_srv.clone(),
+                ));
+            }
+        });
+        return (counters, task);
+    }
+
+    let tls_cfg = acceptor.fetch_cert().await.unwrap();
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
     let task = tokio::spawn(async move {
-        while let Some(stream) = tls_stream.next().await {
-            counters_srv.opens.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let (tcp_stream, _) = listener.accept().await.expect("hbone server accept failed");
+            let tls_acceptor = tls_acceptor.clone();
             let counters_conn = counters_srv.clone();
-            let server = ztunnel::hyper_util::http2_server()
-                .initial_stream_window_size(window_size)
-                .initial_connection_window_size(connection_window_size)
-                .max_frame_size(frame_size)
-                .max_header_list_size(65536)
-                .serve_connection(
-                    hyper_util::rt::TokioIo::new(stream),
-                    service_fn(|req: Request<Incoming>| async move {
-                        let is_sink = req.uri().to_string().ends_with(&format!(":{SINK_PORT}"));
-                        tokio::spawn(async move {
-                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                                let mut io = hyper_util::rt::TokioIo::new(upgraded);
-                                if is_sink {
-                                    let mut total = 0u64;
-                                    let mut buf = vec![0u8; 64 * 1024];
-                                    loop {
-                                        match io.read(&mut buf).await {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => total += n as u64,
-                                        }
-                                    }
-                                    let _ = io.write_all(&total.to_be_bytes()).await;
-                                    let _ = io.shutdown().await;
-                                } else {
-                                    let mut buf = [0u8; 64];
-                                    loop {
-                                        match io.read(&mut buf).await {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => {
-                                                if io.write_all(&buf[..n]).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let _ = io.shutdown().await;
-                                }
-                            }
-                        });
-                        Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
-                    }),
-                );
             tokio::spawn(async move {
-                let _ = server.await;
-                counters_conn.closes.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp_stream.set_nodelay(true);
+                // Two RTTs approximate TCP + TLS/H2 handshake latency across a non-loopback link.
+                tokio::time::sleep(rtt).await;
+                let Ok(stream) = tls_acceptor.accept(tcp_stream).await else {
+                    return;
+                };
+                tokio::time::sleep(rtt).await;
+                counters_conn.opens.fetch_add(1, Ordering::SeqCst);
+                serve_hbone_conn(
+                    stream,
+                    window_size,
+                    connection_window_size,
+                    frame_size,
+                    counters_conn,
+                )
+                .await;
             });
         }
     });
@@ -685,10 +738,120 @@ fn churn_10x32(c: &mut Criterion) {
     group.finish();
 }
 
+fn rtt_cold_burst(c: &mut Criterion) {
+    if is_bench_mode() {
+        raise_nofile_limit();
+    }
+    let rt = build_rt();
+    let mut group = c.benchmark_group("pool_rtt_cold_burst");
+    group.sample_size(10);
+    group.sampling_mode(SamplingMode::Flat);
+    group.warm_up_time(Duration::from_millis(20));
+    group.measurement_time(Duration::from_millis(100));
+
+    let conc = if is_bench_mode() { 32usize } else { 4usize };
+    let rtt_ms = if is_bench_mode() { 2u64 } else { 1u64 };
+    let rtt = Duration::from_millis(rtt_ms);
+
+    for cap in [1u16, 2, 4, 100] {
+        let (env, counters, srv_task) = rt.block_on(async {
+            let env = BenchEnv::start(cap, Duration::from_secs(60)).await;
+            let (counters, srv_task) = spawn_hbone_server_with_rtt(
+                SocketAddr::new(DST_PRIMARY, env.hbone_port),
+                &env.cfg,
+                rtt,
+            )
+            .await;
+            (env, counters, srv_task)
+        });
+        let seq = Arc::new(AtomicU64::new(0));
+        let ta = env.ta.clone();
+        group.throughput(Throughput::Elements(conc as u64));
+        group.bench_function(format!("cap{cap}_conc{conc}_rtt{rtt_ms}ms"), |b| {
+            let seq = seq.clone();
+            b.to_async(&rt).iter(|| {
+                let ta = ta.clone();
+                let id = seq.fetch_add(1, Ordering::Relaxed);
+                let src = IpAddr::V4(Ipv4Addr::new(
+                    127,
+                    20,
+                    ((id / 250) % 250) as u8,
+                    (id % 250 + 1) as u8,
+                ));
+                async move { run_echo_burst(&ta, src, DST_PRIMARY, conc).await }
+            })
+        });
+        let iters = seq.load(Ordering::Relaxed).max(1);
+        let (opens, closes) = counters.snapshot();
+        if is_bench_mode() {
+            println!(
+                "[pool_rtt_cold_burst/cap{cap}_conc{conc}_rtt{rtt_ms}ms] iters={iters} total_opens={opens} opens_per_iter={:.2} closes={closes}",
+                opens as f64 / iters as f64,
+            );
+        }
+        rt.block_on(async {
+            srv_task.abort();
+            env.stop().await;
+        });
+    }
+    group.finish();
+}
+
+fn rtt_warm_burst(c: &mut Criterion) {
+    if is_bench_mode() {
+        raise_nofile_limit();
+    }
+    let rt = build_rt();
+    let mut group = c.benchmark_group("pool_rtt_warm_burst");
+    group.sample_size(10);
+    group.sampling_mode(SamplingMode::Flat);
+    group.warm_up_time(Duration::from_millis(50));
+    group.measurement_time(Duration::from_millis(150));
+
+    let conc = if is_bench_mode() { 32usize } else { 4usize };
+    let rtt_ms = if is_bench_mode() { 2u64 } else { 1u64 };
+    let rtt = Duration::from_millis(rtt_ms);
+
+    for (idx, cap) in [1u16, 2, 4, 100].into_iter().enumerate() {
+        let src = case_src_ip(50 + idx as u8);
+        let (env, counters, srv_task) = rt.block_on(async {
+            let env = BenchEnv::start(cap, Duration::from_secs(60)).await;
+            let (counters, srv_task) = spawn_hbone_server_with_rtt(
+                SocketAddr::new(DST_PRIMARY, env.hbone_port),
+                &env.cfg,
+                rtt,
+            )
+            .await;
+            run_echo_burst(&env.ta, src, DST_PRIMARY, conc).await;
+            (env, counters, srv_task)
+        });
+        let (pre_opens, pre_closes) = counters.snapshot();
+        let ta = env.ta.clone();
+        group.throughput(Throughput::Elements(conc as u64));
+        group.bench_function(format!("cap{cap}_conc{conc}_rtt{rtt_ms}ms"), |b| {
+            b.to_async(&rt)
+                .iter(|| run_echo_burst(&ta, src, DST_PRIMARY, conc))
+        });
+        let (post_opens, post_closes) = counters.snapshot();
+        if is_bench_mode() {
+            println!(
+                "[pool_rtt_warm_burst/cap{cap}_conc{conc}_rtt{rtt_ms}ms] cold_opens={pre_opens} warm_opens={} warm_closes={}",
+                post_opens - pre_opens,
+                post_closes - pre_closes,
+            );
+        }
+        rt.block_on(async {
+            srv_task.abort();
+            env.stop().await;
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().warm_up_time(Duration::from_millis(200));
-    targets = burst_reuse, bulk_transfer, unrelated_destination, failed_destination, churn_10x32
+    targets = rtt_cold_burst, rtt_warm_burst, burst_reuse, bulk_transfer, unrelated_destination, failed_destination, churn_10x32
 }
 
 criterion_main!(benches);
